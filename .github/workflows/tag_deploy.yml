@@ -9,26 +9,31 @@
 #
 # ==============================================================================
 #
-# FORK-SPECIFIC DEVIATIONS from the pupmod-simp-* baseline — this fork keeps
-# the upstream (Vox Pupuli) Gemfile/Rakefile, which lacks simp-rake-helpers:
-# `rake module:build` (puppet-blacksmith) and an inline tag-vs-metadata.json
-# version assertion replace the `pkg:*` / `pupmod:build` tasks. This fork
-# also releases from `simp-X.Y.Z` tags (bare `vX.Y.Z` tags mirror upstream
-# releases), so the trigger includes `simp-`-prefixed patterns. A baseline
-# sync will flatten these unless puppetsync preserves or excludes them.
+# FORK-SPECIFIC DEVIATIONS from the pupmod-simp-* baseline (this is the
+# tag_deploy.yml override for simp-vox_selinux in puppetsync): this fork keeps
+# the upstream (Vox Pupuli) modulesync Gemfile/Rakefile, which lack
+# simp-rake-helpers, so:
+#
+#   * `rake module:build` (puppet-modulebuilder) and an inline
+#     tag-vs-metadata.json version assertion replace the `pkg:*` /
+#     `pupmod:build` tasks
+#   * The puppet gem is pinned via OPENVOX_GEM_VERSION (this Gemfile's
+#     variable), not PUPPET_VERSION
+#   * This fork releases from `simp-X.Y.Z` tags (bare `vX.Y.Z` tags mirror
+#     upstream releases), so the trigger also takes `simp-`-prefixed patterns
 #
 # ==============================================================================
 #
 # This pipeline uses the following GitHub Action Secrets:
 #
-#   GitHub Secret variable               Notes
-#   -------------------------------      ---------------------------------------
+#   GitHub Secret variable                   Notes
+#   ---------------------------------------  ---------------------------------------
 #   PUPPETFORGE_API_TOKEN
-#   SIMP_CORE_REF_FOR_BUILDING_RPMS      simp-core ref (tag) to use to build
-#                                        RPMs with `rake pkg:single`
-#   SIMP_DEV_GPG_SIGNING_KEY             GPG signing key's secret key
-#   SIMP_DEV_GPG_SIGNING_KEY_ID          User ID (name) of signing key
-#   SIMP_DEV_GPG_SIGNING_KEY_PASSPHRASE  Passphrase to use GPG signing key
+#   SIMP_CORE_REF_FOR_BUILDING_RPMS          simp-core ref (tag) to use to build
+#                                            RPMs with `rake pkg:single`
+#   SIMP_RELEASE_GPG_SIGNING_KEY             GPG signing key's secret key
+#   SIMP_RELEASE_GPG_SIGNING_KEY_ID          Fingerprint of signing key
+#   SIMP_RELEASE_GPG_SIGNING_KEY_PASSPHRASE  Passphrase to use GPG signing key
 #
 # ------------------------------------------------------------------------------
 #
@@ -85,6 +90,7 @@ jobs:
           fi
       - name: "Test that Puppet module can build"
         run: "bundle exec rake module:build"
+
 
   create-github-release:
     name: Deploy GitHub Release
@@ -153,13 +159,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TARGET_REPO: ${{ github.repository }}
-    strategy:
-      matrix:
-        os:
-          - centos7
-          - centos8
     steps:
-      - name: Trigger RPM release workflow (${{ matrix.os }})
+      # The build-OS matrix lives in release_rpms.yml (one dispatch builds
+      # every supported EL version) -- see simp/puppetsync#84
+      - name: Trigger RPM release workflow
         uses: actions/github-script@v9
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -167,7 +170,7 @@ jobs:
         with:
           github-token: ${{ secrets.SIMP_AUTO_GITHUB_TOKEN__REPO_SCOPE }}
           script: |
-            console.log( `== Building tag: '${ process.env.TARGET_TAG }' for os '${{ matrix.os}}'` )
+            console.log( `== Building tag: '${ process.env.TARGET_TAG }'` )
             const [owner, repo] = process.env.TARGET_REPO.split('/')
             await github.request('POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches', {
               owner: owner,
@@ -177,11 +180,10 @@ jobs:
               inputs: {
                 release_tag: process.env.TARGET_TAG,
                 clean: 'no',
-                clobber: 'yes',
-                build_container_os: '${{ matrix.os }}'
+                clobber: 'yes'
               }
             }).then((result) => {
-              console.log( `== Submitted workflow dispatch to build RPMs from ${{ matrix.os }}: status ${result.status}` )
+              console.log( `== Submitted workflow dispatch to build RPMs: status ${result.status}` )
             })
 
   deploy-to-puppet-forge:
@@ -205,10 +207,34 @@ jobs:
           bundler-cache: true
       - name: Build Puppet module
         run: bundle exec rake module:build
+      - name: Upload module archive as a workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: puppet-module
+          path: pkg/*.tar.gz
+          if-no-files-found: error
+      - name: Attach module archive to the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" pkg/*.tar.gz --clobber
       - name: Deploy to Puppet Forge (skipped when prerelease)
         run: |
-          curl -X POST --silent --show-error --fail \
+          file="$(find "$PWD/pkg" -name '*.tar.gz')"
+          echo "Uploading: ${file}"
+          response="$(mktemp)"
+          http_code="$(curl -X POST --silent --show-error \
             --user-agent "$FORGE_USER_AGENT" \
             --header "Authorization: Bearer ${PUPPETFORGE_API_TOKEN}" \
-            --form "file=@$(find $PWD/pkg -name ''*.tar.gz'')" \
-            "$FORGE_API_URL"
+            --form "file=@${file}" \
+            --write-out '%{http_code}' \
+            --output "$response" \
+            "$FORGE_API_URL")"
+          echo "Forge API response (HTTP ${http_code}):"
+          cat "$response"; echo
+          case "$http_code" in
+            2*) ;;
+            *)
+              echo "::error ::Puppet Forge upload failed with HTTP ${http_code} (see response above)"
+              exit 1
+              ;;
+          esac
