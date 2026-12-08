@@ -8,18 +8,18 @@
 #
 # ==============================================================================
 #
-# FORK-SPECIFIC DEVIATIONS from the pupmod-simp-* baseline — this fork keeps
-# the upstream (Vox Pupuli) Gemfile/Rakefile, which lacks simp-rake-helpers:
+# FORK-SPECIFIC DEVIATIONS from the pupmod-simp-* baseline (this is the
+# pr_tests.yml override for simp-vox_selinux in puppetsync): this fork keeps
+# the upstream (Vox Pupuli) modulesync Gemfile/Rakefile, which lack
+# simp-rake-helpers, so:
 #
-#   * releng-checks runs `rake module:build` (puppet-blacksmith) instead of
+#   * releng-checks runs `rake module:build` (puppet-modulebuilder) instead of
 #     the `pkg:*` / `pupmod:build` tasks
 #   * The spec matrix pins the puppet gem via OPENVOX_GEM_VERSION (this
-#     Gemfile's variable), not PUPPET_VERSION
+#     Gemfile's variable), not PUPPET_VERSION; the Gemfile has no
+#     OPENFACT_VERSION variable, so there is no openfact pin
 #   * There is no beaker:suites acceptance job; acceptance tests run outside
 #     of GitHub Actions (see ./test-acceptance-with-vagrant)
-#
-# A baseline sync will flatten the first two unless puppetsync preserves or
-# excludes them — if CI breaks on `rake pkg:*` after a sync, that's why.
 #
 # ==============================================================================
 #
@@ -37,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: "Install Ruby 3.2"
+      - name: 'Install Ruby'
         uses: ruby/setup-ruby@v1  # ruby/setup-ruby@ec106b438a1ff6ff109590de34ddc62c540232e0
         with:
           ruby-version: 3.2.11
@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: "Install Ruby 3.2"
+      - name: 'Install Ruby'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: 3.2.11
@@ -60,10 +60,9 @@ jobs:
   ruby-style:
     name: 'Ruby Style'
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
-      - name: "Install Ruby 3.4"
+      - name: 'Install Ruby'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: 3.4.9
@@ -77,7 +76,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: 'Install Ruby 3.4'
+      - name: 'Install Ruby'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: 3.4.9
@@ -90,25 +89,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: 'Install Ruby 3.4'
+      - name: 'Install Ruby'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: 3.4.9
           bundler-cache: true
-      - name: 'Regenerate REFERENCE.md and fail on drift'
-        run: |
-          bundle exec rake strings:generate:reference
-          git diff --exit-code -- REFERENCE.md || {
-            echo '::error file=REFERENCE.md::REFERENCE.md is stale. Run `bundle exec rake strings:generate:reference` and commit the result.'
-            exit 1
-          }
+      - name: 'Check REFERENCE.md freshness'
+        run: bundle exec rake validate:strings
 
   releng-checks:
     name: 'RELENG checks'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: 'Install Ruby 3.4'
+      - name: 'Install Ruby'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: 3.4.9
@@ -144,3 +138,27 @@ jobs:
       - run: 'command -v rpm || if command -v apt-get; then sudo apt-get update; sudo apt-get install -y rpm; fi ||:'
       - run: 'bundle exec rake parallel_spec'
         continue-on-error: ${{matrix.puppet.experimental}}
+
+  # The one check for branch protection to require: GitHub only blocks a
+  # merge on checks listed by name, and this job fails unless every job it
+  # needs succeeded, so the required list never has to track job or matrix
+  # names. Add new jobs to `needs:`.
+  all-checks:
+    name: 'All checks'
+    if: always()
+    needs:
+      - puppet-syntax
+      - puppet-style
+      - ruby-style
+      - file-checks
+      - reference
+      - releng-checks
+      - spec-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: 'Fail unless every needed job succeeded'
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
